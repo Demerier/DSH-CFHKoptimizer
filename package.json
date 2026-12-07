@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-cf-pin",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "type": "module",
   "description": "持续测量 open-design.ai 链路的 Cloudflare 边缘 IP，劣化时自动改写 hosts 优选段。",

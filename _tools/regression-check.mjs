@@ -1475,6 +1475,126 @@ console.log('\n[MERGED] 合并写入的收尾：merged 时也不能少')
     /已切到|已写入/.test(e.manualNow().note), JSON.stringify(e.manualNow().note))
 }
 
+console.log('\n[DISCOVER] 候选池从 DNS 动态发现（2026-12-07 起的默认路径）')
+{
+  /**
+   * 这段守的是「插件不再依赖写死 IP」这件事。
+   *
+   * 为什么要单独一段：静态池曾在一个月内**整体失效**（56 个里 0 个可用），
+   * 而域名已迁到完全不同的两个段。失效时插件的症状不是「报错」，而是
+   * 「把用户钉到一个 403 的边缘上」——比不做更糟。动态发现是这个病的解药，
+   * 所以它自己必须被断言守住，不能只靠「跑起来看着还行」。
+   */
+  const probeMod = await import(pathToFileURL(path.join(P, 'lib', 'probe.js')).href)
+  const { discoverCandidates, DISCOVER_SPAN, DEAD_HOSTS, buildCandidates } = probeMod
+
+  // 假 resolver：不联网，完全可控。
+  const fakeResolver = (table) => ({
+    resolve4: async (host) => {
+      if (!(host in table)) throw new Error('ENOTFOUND')
+      return table[host]
+    },
+  })
+
+  // ---- 1. DNS 给出的地址必须在池子里（否则「发现」等于没发现）
+  const d1 = await discoverCandidates(['amr-link.open-design.ai'], {
+    resolver: fakeResolver({ 'amr-link.open-design.ai': ['104.21.45.58'] }),
+  })
+  check('★ DNS 解析出的地址本身进池', d1.ips.includes('104.21.45.58'), JSON.stringify(d1.ips))
+  check('★ source 标记为 dns', d1.source === 'dns', d1.source)
+  check('★ resolved 如实回报解析结果', d1.resolved[0] === '104.21.45.58', JSON.stringify(d1.resolved))
+
+  // ---- 2. 必须向两侧展开 /24，否则只有 DNS 那几个候选、没有备选可换
+  check('★ 展开同 /24 的 .1 主机位（104.21.45.1 在池里）',
+    d1.ips.includes('104.21.45.1'), JSON.stringify(d1.ips))
+  check('★ 展开相邻 /24（左右各 ' + DISCOVER_SPAN + ' 个）',
+    d1.ips.includes('104.21.44.1') && d1.ips.includes('104.21.46.1'), JSON.stringify(d1.ips))
+  check('★ 不跨出 DISCOVER_SPAN 之外的 /24',
+    !d1.ips.includes('104.21.43.1') && !d1.ips.includes('104.21.47.1'), JSON.stringify(d1.ips))
+
+  // ---- 3. 关键：必须绕开本机 hosts
+  //
+  // 这是最容易犯的错误设计——用 dns.promises.resolve4 会读 /etc/hosts，
+  // 而插件自己就往那儿写。那样等于「从自己钉的 IP 里发现候选」：
+  // 一旦钉住一个坏的，候选池永远是坏的，再也爬不出来。
+  const src = fs.readFileSync(path.join(P, 'lib', 'probe.js'), 'utf8')
+  check('★ 用独立 Resolver 而不是 dns.promises.resolve4（绕开 /etc/hosts）',
+    /new\s+dns\.promises\.Resolver\s*\(/.test(src),
+    '未找到 new dns.promises.Resolver()')
+  check('★ 没有直接用 dns.promises.resolve4',
+    !/dns\.promises\.resolve4\s*\(/.test(src), '出现了 dns.promises.resolve4()')
+
+  // ---- 4. DEAD_HOSTS 必须在动态路径也生效（不能只在静态池里排除）
+  const d2 = await discoverCandidates(['amr-link.open-design.ai'], {
+    resolver: fakeResolver({ 'amr-link.open-design.ai': ['172.67.192.105'] }),
+  })
+  check('★ 动态发现同样排除 DEAD_HOSTS 里的地址', !d2.ips.includes('172.67.193.1'), JSON.stringify(d2.ips))
+
+  // ---- 5. 去重：同一 /24 的多个 DNS 地址不应产生重复候选
+  const d3 = await discoverCandidates(['amr-link.open-design.ai'], {
+    resolver: fakeResolver({ 'amr-link.open-design.ai': ['104.21.45.58', '104.21.45.200'] }),
+  })
+  check('★ 候选池无重复', new Set(d3.ips).size === d3.ips.length, JSON.stringify(d3.ips))
+
+  // ---- 6. IPv6 / 非法值必须被丢弃（候选池全程按 IPv4 工作）
+  const d4 = await discoverCandidates(['amr-link.open-design.ai'], {
+    resolver: fakeResolver({ 'amr-link.open-design.ai': ['2606:4700:3036::ac43:d269', '104.21.45.58'] }),
+  })
+  check('★ IPv6 被丢弃，只保留 IPv4',
+    !d4.ips.some((ip) => ip.includes(':')), JSON.stringify(d4.ips))
+  check('★ 同批的 IPv4 仍然保留', d4.ips.includes('104.21.45.58'), JSON.stringify(d4.ips))
+
+  // ---- 7. 多域名合并
+  const d5 = await discoverCandidates(['a.example', 'b.example'], {
+    resolver: fakeResolver({ 'a.example': ['104.21.45.58'], 'b.example': ['172.67.200.105'] }),
+  })
+  check('★ 多个域名的解析结果都会并入', d5.ips.includes('104.21.45.58') && d5.ips.includes('172.67.200.105'),
+    JSON.stringify(d5.ips))
+
+  // ---- 8. 单域名失败不拖垮其它域名
+  const d6 = await discoverCandidates(['dead.example', 'ok.example'], {
+    resolver: fakeResolver({ 'ok.example': ['104.21.45.58'] }),
+  })
+  check('★ 一个域名解析失败时，另一个仍然有效', d6.source === 'dns' && d6.ips.includes('104.21.45.58'),
+    JSON.stringify({ source: d6.source, ips: d6.ips }))
+
+  // ---- 9. DNS 全挂时必须退回静态池（不能候选为空、直接瘫痪）
+  const d7 = await discoverCandidates(['nowhere.example'], { resolver: fakeResolver({}) })
+  check('★ DNS 全部失败时退回静态池', d7.source === 'static', d7.source)
+  check('★ 退回的池子非空（否则插件等于瘫痪）', d7.ips.length > 0, String(d7.ips.length))
+  check('★ 退回的是 buildCandidates 的内容',
+    JSON.stringify(d7.ips) === JSON.stringify(buildCandidates()), '与 buildCandidates 不一致')
+}
+
+console.log('\n[DISCOVER] 引擎真的用上了动态发现（接线断言，不是只测函数）')
+{
+  /**
+   * 只断言 discoverCandidates 本身正确是不够的——把引擎的接线改回静态池，
+   * 上面的断言照样全绿（SJCGATE2 那次教训：独立审计把 engine 两处过滤改回
+   * NEAR_COLOS，268 项断言一条没红）。所以这里必须让引擎真的跑一轮。
+   */
+  const f = mkHosts(['# >>> CLOUDFLARE-PIN BEGIN (managed by cf_pin.py) >>>', '162.159.150.1 amr-link.open-design.ai', '# <<< CLOUDFLARE-PIN END <<<'])
+  const e = mkEngine(f, { autoWrite: true }, true)
+  e.reloadFromHosts()
+  let called = 0
+  e.probe = {
+    discoverCandidates: async () => {
+      called += 1
+      return { ips: ['104.21.45.1'], source: 'dns', resolved: ['104.21.45.58'] }
+    },
+    buildCandidates: () => { throw new Error('不该退回静态池'); },
+    tcpRtt: async () => ({ rtt: 20, loss: 0 }),
+    tlsTrace: async () => ({ colo: 'HKG', totalMs: 300 }),
+    probeDomain: async (_ip, domain) => ({ domain, p50: 500, p95: 600, loss: 0, n: 10, timeouts: 0, connRetries: 0, samples: [] }),
+  }
+  await e.runCandidateRound()
+  check('★ 引擎调用了 discoverCandidates', called === 1, 'calls=' + called)
+  check('★ poolSource 被记成 dns', e.poolSource === 'dns', String(e.poolSource))
+  check('★ resolvedIps 如实记录', e.resolvedIps[0] === '104.21.45.58', JSON.stringify(e.resolvedIps))
+  check('★ 快照暴露 poolSource（诊断用）', e.snapshot().round.poolSource === 'dns',
+    JSON.stringify(e.snapshot().round.poolSource))
+}
+
 console.log('\n[SJC] 三道闸门：候选池 / 可接受机房 / 连接层重试')
 {
   /**

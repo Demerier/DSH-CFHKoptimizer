@@ -1634,6 +1634,20 @@ window.__ModuleLoader__.load({
       rows.push(['hosts', snapshot.hosts?.path || '—'])
       rows.push(['域名', (snapshot.hosts?.currentDomains ?? []).join(', ') || '—'])
       /**
+       * 候选来源。这一行是用来分辨「插件没找到更好的线路」到底是哪一种：
+       *   - dns：从解析结果动态发现，候选池跟得上域名的真实边缘；
+       *   - static：DNS 不可用、退回了写死的池子。这个池子有保质期，
+       *     长期停在这里说明该重新审视它了。
+       * 没有它，用户只能看到「没有更好的线路」，分不出是网络问题还是池子过期。
+       */
+      const poolSource = snapshot.round?.poolSource
+      if (poolSource === 'dns') {
+        const resolved = (snapshot.round?.resolvedIps ?? []).join(', ')
+        rows.push(['候选来源', resolved === '' ? 'DNS 动态发现' : `DNS 动态发现（${resolved}）`])
+      } else if (poolSource === 'static') {
+        rows.push(['候选来源', '内置池（DNS 未返回结果）'])
+      }
+      /**
        * 最近一次真实失败的原因。
        *
        * 引擎把「读 hosts 失败 / 采样失败 / 候选轮失败 / 写入失败」的具体原因
