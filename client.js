@@ -1626,7 +1626,11 @@ window.__ModuleLoader__.load({
             ? ' · ' + snapshot.lastSwitchCertNote
             : '')
         : '还没换过'])
-      rows.push(['权限', snapshot.admin === true ? '管理员' : '普通用户，无法改写 hosts'])
+      rows.push(['权限', snapshot.admin === true
+        ? '管理员'
+        : (snapshot.canUseHelper === true
+          ? '普通用户，经提权助手写入'
+          : '普通用户，无法改写 hosts')])
       rows.push(['hosts', snapshot.hosts?.path || '—'])
       rows.push(['域名', (snapshot.hosts?.currentDomains ?? []).join(', ') || '—'])
       /**

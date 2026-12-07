@@ -825,7 +825,7 @@ console.log('\n[EDGE] probeDomain 必须真的把 403 记成不可用（而不�
   check('证书失败结论会过期', e.isCertFailed('104.26.0.1') === false)
 }
 
-console.log('\n[CERT] 链路超时不算证书失败：重试一次，仍失败则放行但标记未校验')
+console.log('\n[CERT] 链路超时不算证书失败，但**绝不放行写入**（2026-12-07 收紧）')
 {
   const f = mkHosts(['# >>> CLOUDFLARE-PIN BEGIN (managed by cf_pin.py) >>>', '162.159.150.1 amr-link.open-design.ai', '# <<< CLOUDFLARE-PIN END <<<'])
   const e = mkEngine(f, { autoWrite: true }, true)
@@ -836,11 +836,47 @@ console.log('\n[CERT] 链路超时不算证书失败：重试一次，仍失败�
   let calls = 0
   e.verifyCert = async () => { calls += 1; return { ok: false, message: 'tls timeout' } }
 
+  const before = fs.readFileSync(f, "utf8")
   const r = await e.apply({ forced: true })
-  check('链路超时仍然写入（不被烂网络锁死）', r.ok === true, JSON.stringify(r))
-  check('标记为「未校验」', r.certUnverified === true, JSON.stringify(r.certUnverified))
+  check('★ 链路超时的候选不被写进 hosts', r.ok === false, JSON.stringify(r))
+  check('★ hosts 内容一个字都没动', fs.readFileSync(f, "utf8") === before)
+  check('★ 报错说清是「连不上」而不是「证书不过」', String(r.reason).includes('无法建立连接'), String(r.reason))
   check('确实重试了一次（共 2 次握手）', calls === 2, 'calls=' + calls)
   check('链路超时不会被记成证书失败', e.isCertFailed('104.26.0.1') === false)
+}
+
+console.log('\n[CERT] 混合成因：一个 403 + 一个超时 → 仍然不写入，且分别说明')
+{
+  const f = mkHosts(['# >>> CLOUDFLARE-PIN BEGIN (managed by cf_pin.py) >>>', '162.159.150.1 amr-link.open-design.ai', '# <<< CLOUDFLARE-PIN END <<<'])
+  const e = mkEngine(f, { autoWrite: true }, true)
+  e.current = { ip: '162.159.150.1', address: 'amr-link.open-design.ai', p50: 900, p95: 950, loss: 0, samples: 20, at: Date.now(), durationMs: 1, reliable: true }
+  e.candidates = [
+    { ip: '104.26.0.1', colo: 'HKG', p50: 200, p95: 260, samples: 40, timeouts: 0, loss: 0, broken: false, qualified: true, perDomain: {} },
+    { ip: '104.26.2.1', colo: 'HKG', p50: 210, p95: 270, samples: 40, timeouts: 0, loss: 0, broken: false, qualified: true, perDomain: {} },
+  ]
+  e.verifyCert = async (ip) => ip === '104.26.0.1'
+    ? { ok: false, message: '边缘拒绝服务: error code: 1034（amr-link.open-design.ai）' }
+    : { ok: false, message: 'tls timeout' }
+  const before = fs.readFileSync(f, "utf8")
+  const r = await e.apply({ forced: false })
+  check('★ 两种成因都不写入', r.ok === false, JSON.stringify(r))
+  check('★ hosts 未改动', fs.readFileSync(f, "utf8") === before)
+  check('★ 报错同时点名 403 与连不上', String(r.reason).includes('边缘拒绝服务') && String(r.reason).includes('无法建立连接'), String(r.reason))
+}
+
+console.log('\n[CERT] 一个通过 + 一个超时 → 只写通过的那个（闸门按候选隔离，不连坐）')
+{
+  const f = mkHosts(['# >>> CLOUDFLARE-PIN BEGIN (managed by cf_pin.py) >>>', '162.159.150.1 amr-link.open-design.ai', '# <<< CLOUDFLARE-PIN END <<<'])
+  const e = mkEngine(f, { autoWrite: true }, true)
+  e.current = { ip: '162.159.150.1', address: 'amr-link.open-design.ai', p50: 900, p95: 950, loss: 0, samples: 20, at: Date.now(), durationMs: 1, reliable: true }
+  e.candidates = [
+    { ip: '104.26.0.1', colo: 'HKG', p50: 200, p95: 260, samples: 40, timeouts: 0, loss: 0, broken: false, qualified: true, perDomain: {} },
+    { ip: '104.26.2.1', colo: 'HKG', p50: 210, p95: 270, samples: 40, timeouts: 0, loss: 0, broken: false, qualified: true, perDomain: {} },
+  ]
+  e.verifyCert = async (ip) => ip === '104.26.0.1' ? { ok: true, message: '证书校验通过' } : { ok: false, message: 'tls timeout' }
+  const r = await e.apply({ forced: false })
+  check('★ 写入的是通过校验的那个', r.ok === true && r.ips.length === 1 && r.ips[0] === '104.26.0.1', JSON.stringify(r))
+  check('★ 超时的那个被跳过而不是被写进去', !String(r.ips).includes('104.26.2.1'), JSON.stringify(r.ips))
 }
 
 console.log('\n[DEGRADE] 全劣化时手动写入，但要如实说明丢包更高')

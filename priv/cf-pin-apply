@@ -1,0 +1,241 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""cf-pin-apply —— dsh-cf-pin 的提权写入口，**只做一件事**：改写 hosts 的标记段。
+
+为什么需要它：macOS 的 /etc/hosts 属于 root，而 DSH 以普通用户身份运行。
+插件自己的硬规则是「绝不弹密码框」（见 lib/admin.js），所以它不会自己去 sudo；
+这里提供一个被 sudoers 精确放行的助手，让「写 hosts」这一步能在不打断用户的前提下完成。
+
+安全边界（这套是**按「本机任意进程都能调用它」来设计的**，不是按「只有插件会调用」）：
+
+  1. 只接受 `IP 域名` 形式的行，一行一个；空输入 = 删除标记段。
+  2. IP 必须是 **Cloudflare 官方网段**内的 IPv4。这一条把后果封死成
+     「把某个域名指到某朵 Cloudflare 边缘」，而不能指到任意主机。
+  3. 域名必须在内置白名单里。即使有人拿到调用权，也改不了别的域名。
+  4. **只重写标记段**，文件其余部分逐字节保留（别的工具的段、注释、换行符）。
+  5. 不接受任何命令行参数，也不读环境变量决定目标文件——路径是写死的常量。
+     这样可以给 sudoers 写 `NOPASSWD: /usr/local/libexec/cf-pin-apply ""`
+     （空参数列表），调用方连一个字节的参数都塞不进来。
+
+换句话说：即便某个本地进程直接调用这个助手，它能做到的也只有「在 Cloudflare
+的边缘节点之间挑一个来承载 open-design.ai」——而这正是插件本身要做的决定，
+没有扩大攻击面。
+
+安装见 priv/install.sh。用法（正常由插件调用，也可手动）：
+
+    printf '104.21.45.58 amr-link.open-design.ai\n' | sudo /usr/local/libexec/cf-pin-apply
+    sudo /usr/local/libexec/cf-pin-apply </dev/null   # 删除标记段
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+HOSTS = "/private/etc/hosts"
+BEGIN_MARK = "# >>> CLOUDFLARE-PIN BEGIN (managed by cf_pin.py) >>>"
+END_MARK = "# <<< CLOUDFLARE-PIN END <<<"
+BACKUP = HOSTS + ".cf-pin.bak"
+
+#: 允许写进 hosts 的域名。改这里需要重新安装助手。
+ALLOWED_DOMAINS = frozenset({
+    "open-design.ai",
+    "www.open-design.ai",
+    "amr-link.open-design.ai",
+    "cloudflare.com",
+    "www.cloudflare.com",
+})
+
+#: Cloudflare 官方 IPv4 网段（https://www.cloudflare.com/ips-v4）。
+CLOUDFLARE_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+))
+
+#: 一次最多写几条。插件实际最多 2 个 IP × 若干域名，8 条已经很宽松。
+MAX_LINES = 8
+
+LINE_RE = re.compile(r"^(?P<ip>[0-9.]+) (?P<domain>[a-z0-9.-]+)$")
+
+
+class Rejected(Exception):
+    """输入不合法。带一条给人看的原因。"""
+
+
+def fail(reason: str) -> "NoReturn":  # noqa: F821 - 仅用于类型可读性
+    print(json.dumps({"ok": False, "reason": reason}, ensure_ascii=False))
+    sys.exit(2)
+
+
+def parse_pairs(text: str) -> list[tuple[str, str]]:
+    """把 stdin 解析成 (ip, domain) 列表。任何一行不合法都整体拒绝，不做部分写入。"""
+    pairs: list[tuple[str, str]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line == "" or line.startswith("#"):
+            continue
+        match = LINE_RE.match(line)
+        if match is None:
+            raise Rejected(f"无法解析的行：{line[:60]}")
+        ip_text = match.group("ip")
+        domain = match.group("domain")
+        try:
+            ip = ipaddress.IPv4Address(ip_text)
+        except ValueError:
+            raise Rejected(f"不是合法的 IPv4：{ip_text[:40]}") from None
+        if not any(ip in net for net in CLOUDFLARE_NETS):
+            raise Rejected(f"不在 Cloudflare 网段内：{ip}")
+        if domain not in ALLOWED_DOMAINS:
+            raise Rejected(f"域名不在白名单内：{domain[:60]}")
+        pairs.append((str(ip), domain))
+    if len(pairs) > MAX_LINES:
+        raise Rejected(f"条目过多（{len(pairs)} > {MAX_LINES}）")
+    # 同一域名必须相邻（同域名的多个 IP 连续），否则 hosts 语义上仍然有效，
+    # 但会让「标记段第一行 = 当前 IP」这条读取约定变得难以解释。这里直接拒绝。
+    seen: set[str] = set()
+    last = None
+    for _, domain in pairs:
+        if domain != last:
+            if domain in seen:
+                raise Rejected(f"同一域名的条目必须相邻：{domain}")
+            seen.add(domain)
+            last = domain
+    return pairs
+
+
+def strip_block(text: str) -> tuple[str, bool]:
+    """删除标记段（含标记行），返回 (剩余内容, 是否真的删掉了什么)。"""
+    out: list[str] = []
+    skipping = False
+    removed = False
+    for line in text.splitlines(keepends=True):
+        bare = line.strip()
+        if bare == BEGIN_MARK:
+            skipping = True
+            removed = True
+            continue
+        if bare == END_MARK:
+            skipping = False
+            removed = True
+            continue
+        if not skipping:
+            out.append(line)
+    return "".join(out), removed
+
+
+def render_block(pairs: list[tuple[str, str]], eol: str) -> str:
+    body = [BEGIN_MARK]
+    body += [f"{ip} {domain}" for ip, domain in pairs]
+    body.append(END_MARK)
+    return eol.join(body) + eol
+
+
+def compose(current: str, pairs: list[tuple[str, str]]) -> tuple[str, bool]:
+    """生成新 hosts 内容。pairs 为空时等于「删除标记段」。"""
+    eol = "\r\n" if "\r\n" in current else "\n"
+    base, removed = strip_block(current)
+    if not pairs:
+        return base, removed
+    if base and not base.endswith(("\n", "\r")):
+        base += eol
+    return base + render_block(pairs, eol), removed
+
+
+def write_atomic(new_text: str) -> None:
+    real = os.path.realpath(HOSTS)
+    directory = os.path.dirname(real)
+    fd, tmp = tempfile.mkstemp(prefix=".cf-pin.", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(new_text)
+        # 以 root 运行时 mkstemp 建出来的文件本就属 root，chown/chmod 只是兜底；
+        # 非 root 环境下它们会失败（这不影响判断逻辑，只影响落盘），所以不致命。
+        try:
+            os.chmod(tmp, 0o644)
+            os.chown(tmp, 0, 0)
+        except OSError:
+            pass
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def flush_dns() -> None:
+    """刷新缓存。失败不影响结论：hosts 已经落盘，缓存过期后自然生效。"""
+    for command in (["dscacheutil", "-flushcache"], ["killall", "-HUP", "mDNSResponder"]):
+        try:
+            subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        fail("必须以 root 运行（sudo）")
+
+    try:
+        pairs = parse_pairs(sys.stdin.read())
+    except Rejected as rejected:
+        fail(str(rejected))
+
+    try:
+        with open(HOSTS, "r", encoding="utf-8", errors="surrogateescape", newline="") as handle:
+            current = handle.read()
+    except OSError as error:
+        fail(f"读 hosts 失败：{error}")
+
+    next_text, removed = compose(current, pairs)
+
+    if next_text == current:
+        print(json.dumps({
+            "ok": True,
+            "removed": removed,
+            "ips": [ip for ip, _ in pairs],
+            "domains": sorted({domain for _, domain in pairs}),
+            "mode": "unchanged",
+        }, ensure_ascii=False))
+        return 0
+
+    try:
+        if os.path.exists(HOSTS):
+            with open(HOSTS, "rb") as source, open(BACKUP, "wb") as target:
+                target.write(source.read())
+        write_atomic(next_text)
+    except OSError as error:
+        fail(f"写 hosts 失败：{error}")
+
+    flush_dns()
+    print(json.dumps({
+        "ok": True,
+        "removed": removed,
+        "ips": [ip for ip, _ in pairs],
+        "domains": sorted({domain for _, domain in pairs}),
+        "mode": "atomic",
+    }, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

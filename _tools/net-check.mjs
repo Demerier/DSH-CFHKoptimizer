@@ -188,12 +188,19 @@ console.log('\n[口径] 候选池构造')
   // 2026-11-03：加入 SJC 段 104.17.128-159（32 个全取）后从 256 → 288。
   // 2026-11-06：实测 288 个里只有 24 个是 HKG（162.159.128-158 偶数 16 + 104.26.0-14 偶数 8），
   // 其余 232 个是 LAX / TCP 443 不可达 / FRA·AMS-DOG·DEN，全部删除后 288 → 56。
-  check('共 56 个', pool.length === 56, String(pool.length))
-  check('无重复', new Set(pool).size === 56, String(new Set(pool).size))
-  check('全部落在 162.159.128-158（偶）、104.26.0-14（偶）或 104.17.128-159',
+  // 2026-12-07：该 zone 的真实边缘已迁走，上面三段**全部不再服务它**
+  // （实测 56 个里 51 个 403/1034、5 个连接超时，可用数为 0）。
+  // 新增实测为 HKG 的两段：104.21.32-47（16 个，逐段全测均 HKG）与
+  // 172.67.192-207（16 个 /24，其中 172.67.193.1 四次握手全 ECONNRESET，
+  // 由 DEAD_HOSTS 排除）。56 + 16 + 15 = 87。
+  check('共 87 个', pool.length === 87, String(pool.length))
+  check('无重复', new Set(pool).size === 87, String(new Set(pool).size))
+  check('全部落在已知的五个段里',
     pool.every((ip) => /^162\.159\.(12[89]|1[3-5][02468])\.1$/.test(ip)
       || /^104\.26\.(0|2|4|6|8|10|12|14)\.1$/.test(ip)
-      || /^104\.17\.(12[89]|1[3-5]\d)\.1$/.test(ip)))
+      || /^104\.17\.(12[89]|1[3-5]\d)\.1$/.test(ip)
+      || /^104\.21\.(3[2-9]|4[0-7])\.1$/.test(ip)
+      || /^172\.67\.(19[2-9]|20[0-7])\.1$/.test(ip)))
   check('按数值升序', pool.every((ip, i) => i === 0 || key(pool[i - 1]) < key(ip)))
   check('162.159 段只剩 128-158 的偶数 /24（160 起是 FRA / 不可达）',
     pool.filter((ip) => ip.startsWith('162.159.')).every((ip) => {
@@ -205,8 +212,30 @@ console.log('\n[口径] 候选池构造')
       const third = Number(ip.split('.')[2])
       return third >= 0 && third <= 14 && third % 2 === 0
     }))
-  check('162.159/104.26 段隔 2 个 /24 取 1（第三段全偶）',
-    pool.filter((ip) => !ip.startsWith('104.17.')).every((ip) => Number(ip.split('.')[2]) % 2 === 0))
+  check('旧的 162.159/104.26 段仍隔 2 个 /24 取 1（第三段全偶）',
+    pool.filter((ip) => ip.startsWith('162.159.') || ip.startsWith('104.26.'))
+      .every((ip) => Number(ip.split('.')[2]) % 2 === 0))
+  /**
+   * 2026-12-07 新增两段的存在性。和上面 SJC 段同样的道理：只断言「池子变大」
+   * 证明不了这两段在里面——把 104.21 换成别的段，长度断言照样全绿。
+   * 这两段是**当前唯一实测能用的段**，所以必须逐段守住成员。
+   */
+  const hkg21 = pool.filter((ip) => ip.startsWith('104.21.'))
+  check('★ 池子里有 16 个 104.21 候选（32-47 整段全取）', hkg21.length === 16, String(hkg21.length))
+  check('★ 104.21 段正好是 32..47，一个不缺',
+    hkg21.every((ip, i) => Number(ip.split('.')[2]) === 32 + i),
+    JSON.stringify(hkg21.map((ip) => Number(ip.split('.')[2]))))
+  const hkg67 = pool.filter((ip) => ip.startsWith('172.67.'))
+  check('★ 池子里有 15 个 172.67 候选（192-207 去掉 193）', hkg67.length === 15, String(hkg67.length))
+  check('★ 172.67 段覆盖 192..207 但排除 193（实测 4/4 ECONNRESET）',
+    hkg67[0] === '172.67.192.1' && hkg67[hkg67.length - 1] === '172.67.207.1'
+      && !pool.includes('172.67.193.1'), JSON.stringify(hkg67.slice(0, 3)))
+  check('★ 不含 104.21.32 以下（31 及以下是 LAX）',
+    !pool.some((ip) => ip.startsWith('104.21.') && Number(ip.split('.')[2]) < 32))
+  check('★ 不含 104.21.48+（48 起是 LAX）',
+    !pool.some((ip) => ip.startsWith('104.21.') && Number(ip.split('.')[2]) >= 48))
+  check('★ 不含 172.67.208+（208 起是 LAX）',
+    !pool.some((ip) => ip.startsWith('172.67.') && Number(ip.split('.')[2]) >= 208))
   // SJC 段的存在性：这是这次改动的**目的**，必须有断言守住。
   // 段位意义：只测「池子变大了」证明不了 SJC 在里面——把 104.17 换成别的段，
   // 长度断言照样全绿。必须断言真实的 SJC 段成员。
